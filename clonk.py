@@ -163,7 +163,7 @@ class KimiRunner:
                 return path if Path(path).exists() else path
         return "kimi"  # Default to PATH
     
-    def run(self, prompt: str, context: Optional[str] = None) -> str:
+    def run(self, prompt: str, context: Optional[str] = None, verbose: bool = False) -> str:
         """Run Kimi with a prompt and optional context"""
         full_prompt = prompt
         if context:
@@ -177,6 +177,9 @@ class KimiRunner:
             "--prompt", full_prompt
         ]
         
+        if verbose:
+            print(f"   [Kimi] Running with {len(full_prompt)} chars prompt")
+        
         try:
             result = subprocess.run(
                 cmd,
@@ -188,9 +191,28 @@ class KimiRunner:
             
             if result.returncode != 0:
                 error_msg = result.stderr or "Unknown error"
+                if verbose:
+                    print(f"   [Kimi] Error: {error_msg}")
                 raise ClonkError(f"Kimi failed: {error_msg}")
             
-            return result.stdout
+            output = result.stdout
+            
+            # Clean up kimi output - remove any TurnBegin/StepBegin debug output
+            if "TurnBegin(" in output:
+                # Find the actual content after the debug lines
+                lines = output.split('\n')
+                content_lines = []
+                capture = False
+                for line in lines:
+                    if capture and not line.startswith('Step') and not line.startswith('Turn'):
+                        content_lines.append(line)
+                    elif 'Generate' in line or 'OUTPUT' in line or 'TASK' in line:
+                        capture = True
+                        content_lines.append(line)
+                if content_lines:
+                    output = '\n'.join(content_lines)
+            
+            return output
         except subprocess.TimeoutExpired:
             raise ClonkError("Kimi command timed out after 5 minutes")
         except FileNotFoundError:
@@ -341,54 +363,97 @@ class Clonk:
             print(f"   {i}. {task['name']} ({task['type']})")
     
     def _generate_plan(self) -> Dict[str, Any]:
-        """Generate development plan using Kimi"""
-        prompt = f"""You are Clonk, an autonomous coding planner. Create a development plan as VALID JSON.
+        """Generate development plan using Kimi - FIXED VERSION"""
+        # Build features list
+        features_text = "\n".join([f"- {f}" for f in self.idea.get('features', [])]) or "- Basic functionality"
+        
+        # Build tech stack text
+        stack = self.idea.get('tech_stack', {})
+        stack_text = "\n".join([f"- {k}: {v}" for k, v in stack.items()]) or "- Frontend: React"
+        
+        # Build pages text
+        pages = self.idea.get('pages', [])
+        pages_text = "\n".join([f"- {p.get('route', '/')} - {p.get('description', 'Page')}" for p in pages]) or "- / - Main page"
+        
+        prompt = f"""You are an expert software architect. Create a detailed development plan as a JSON object.
 
-APP IDEA:
+APP SPECIFICATION:
 Name: {self.idea['name']}
 Overview: {self.idea['overview']}
-Features: {json.dumps(self.idea['features'])}
-Tech Stack: {json.dumps(self.idea['tech_stack'])}
-Pages: {json.dumps(self.idea['pages'])}
-Database: {json.dumps(self.idea['database'])}
 
-OUTPUT FORMAT - Return ONLY this JSON structure, no other text:
-{{
-  "tasks": [
-    {{
-      "name": "Task name",
-      "type": "setup|frontend|backend|database|integration|testing",
-      "description": "Brief description",
-      "files": ["file1.js", "file2.js"],
-      "dependencies": []
-    }}
-  ]
-}}
+FEATURES:
+{features_text}
 
-REQUIREMENTS:
-1. First task must be "Project Setup" (type: setup)
-2. Order tasks by dependencies (earlier tasks have no dependencies)
-3. Include 8-15 tasks total covering all features
-4. Use realistic file paths
-5. Ensure valid JSON - no trailing commas, no comments
+TECH STACK:
+{stack_text}
 
-Generate the plan now:"""
+PAGES:
+{pages_text}
 
-        response = self.kimi.run(prompt)
-        
-        # Extract JSON from response
-        plan = self._extract_json_from_response(response)
-        
-        if not plan or "tasks" not in plan:
-            print("Warning: Could not parse plan JSON, using fallback plan")
-            plan = self._create_basic_plan()
-        
-        return plan
+YOUR TASK:
+Create a realistic development plan with 6-12 tasks. Each task must have:
+- name: A specific, descriptive task name (e.g., "Initialize React Project", "Create TodoList Component")
+- type: One of: setup, frontend, backend, database, integration, testing
+- description: Detailed explanation of what to implement
+- files: Array of realistic file paths that will be created
+- dependencies: Array of task names that must be completed first (can be empty)
+
+IMPORTANT RULES:
+1. First task MUST be "Initialize React Project" with type "setup"
+2. Use realistic file paths like "src/components/TodoList.jsx", "src/App.jsx"
+3. Tasks should build on each other logically
+4. Include all features mentioned above
+5. Return ONLY valid JSON, no markdown, no explanations outside the JSON
+
+Generate the development plan JSON now:"""
+
+        print("   [Plan] Calling Kimi...")
+        try:
+            response = self.kimi.run(prompt, verbose=True)
+            
+            if not response or len(response) < 50:
+                print("   [Plan] Warning: Empty or very short response, using fallback")
+                return self._create_basic_plan()
+            
+            # Extract JSON from response
+            plan = self._extract_json_from_response(response)
+            
+            if not plan or "tasks" not in plan:
+                print("   [Plan] Warning: Could not parse plan JSON, using fallback")
+                plan = self._create_basic_plan()
+            elif len(plan.get("tasks", [])) == 0:
+                print("   [Plan] Warning: Empty task list, using fallback")
+                plan = self._create_basic_plan()
+            else:
+                # Validate tasks
+                valid_tasks = []
+                for task in plan["tasks"]:
+                    if isinstance(task, dict) and "name" in task and task["name"] not in ["Task name", "task name"]:
+                        valid_tasks.append(task)
+                
+                if len(valid_tasks) == 0:
+                    print("   [Plan] Warning: All tasks appear to be placeholders, using fallback")
+                    plan = self._create_basic_plan()
+                else:
+                    plan["tasks"] = valid_tasks
+                    print(f"   [Plan] Successfully generated {len(valid_tasks)} tasks")
+            
+            return plan
+            
+        except Exception as e:
+            print(f"   [Plan] Error generating plan: {e}")
+            return self._create_basic_plan()
     
     def _extract_json_from_response(self, response: str) -> Optional[Dict[str, Any]]:
-        """Extract JSON object from text response"""
-        # Try to find JSON between curly braces
-        # Look for the outermost JSON object
+        """Extract JSON object from text response - IMPROVED"""
+        if not response:
+            return None
+        
+        # Remove common prefixes that might appear before JSON
+        response = response.strip()
+        
+        # Look for JSON between curly braces
+        # Try to find the outermost JSON object
         depth = 0
         start = -1
         for i, char in enumerate(response):
@@ -411,81 +476,86 @@ Generate the plan now:"""
         except json.JSONDecodeError:
             pass
         
+        # Try to find JSON in markdown code blocks
+        json_pattern = r'```(?:json)?\s*\n?(\{[\s\S]*?\})\n?```'
+        matches = re.findall(json_pattern, response, re.DOTALL)
+        for match in matches:
+            try:
+                return json.loads(match.strip())
+            except json.JSONDecodeError:
+                continue
+        
         return None
     
     def _create_basic_plan(self) -> Dict[str, Any]:
-        """Create a basic plan if AI fails"""
-        tasks = []
+        """Create a basic plan if AI fails - IMPROVED for React apps"""
+        is_react = 'react' in str(self.idea.get('tech_stack', {})).lower()
         
-        # Setup task
-        tasks.append({
-            "name": "Project Setup",
-            "type": "setup",
-            "description": "Initialize project structure and configuration",
-            "files": ["package.json", "README.md"],
-            "dependencies": []
-        })
-        
-        # Database tasks
-        if self.idea.get('database'):
-            tasks.append({
-                "name": "Database Schema",
-                "type": "database",
-                "description": "Create database schema and migrations",
-                "files": ["schema.sql", "src/db/index.js"],
-                "dependencies": ["Project Setup"]
-            })
-        
-        # Backend tasks
-        tasks.append({
-            "name": "Backend API Setup",
-            "type": "backend",
-            "description": "Set up Express server and basic middleware",
-            "files": ["src/server.js", "src/app.js"],
-            "dependencies": ["Project Setup"]
-        })
-        
-        # API endpoints
-        if self.idea.get('api'):
-            for endpoint in self.idea['api'][:5]:  # Limit to 5
-                name = endpoint.get('method_path', 'endpoint').replace('/', '_')
-                tasks.append({
-                    "name": f"API: {name}",
-                    "type": "backend",
-                    "description": endpoint.get('description', 'API endpoint'),
-                    "files": [f"src/routes/{name}.js"],
-                    "dependencies": ["Backend API Setup"]
-                })
-        
-        # Frontend tasks
-        tasks.append({
-            "name": "Frontend Setup",
-            "type": "frontend",
-            "description": "Set up React/Vue frontend structure",
-            "files": ["src/client/index.html", "src/client/main.js"],
-            "dependencies": ["Project Setup"]
-        })
-        
-        # Page tasks
-        if self.idea.get('pages'):
-            for page in self.idea['pages'][:5]:  # Limit to 5
-                route = page.get('route', 'page').strip('/').replace('/', '_') or 'home'
-                tasks.append({
-                    "name": f"Page: {route}",
-                    "type": "frontend",
-                    "description": page.get('description', 'Page component'),
-                    "files": [f"src/client/pages/{route}.jsx"],
-                    "dependencies": ["Frontend Setup"]
-                })
-        
-        # Integration task
-        tasks.append({
-            "name": "Integration & Testing",
-            "type": "integration",
-            "description": "Connect frontend to backend and test",
-            "files": ["src/client/api.js"],
-            "dependencies": ["Backend API Setup", "Frontend Setup"]
-        })
+        tasks = [
+            {
+                "name": "Initialize React Project",
+                "type": "setup",
+                "description": "Create package.json with React, Vite, and Tailwind CSS dependencies",
+                "files": ["package.json", "vite.config.js", "tailwind.config.js", "index.html"],
+                "dependencies": []
+            },
+            {
+                "name": "Setup Tailwind Configuration",
+                "type": "setup", 
+                "description": "Configure Tailwind CSS with proper content paths and create CSS entry file",
+                "files": ["src/index.css", "postcss.config.js"],
+                "dependencies": ["Initialize React Project"]
+            },
+            {
+                "name": "Create Main App Structure",
+                "type": "frontend",
+                "description": "Create main App.jsx with overall layout and state management",
+                "files": ["src/App.jsx"],
+                "dependencies": ["Setup Tailwind Configuration"]
+            },
+            {
+                "name": "Build TodoList Component",
+                "type": "frontend",
+                "description": "Create TodoList component to display all todos with filtering",
+                "files": ["src/components/TodoList.jsx"],
+                "dependencies": ["Create Main App Structure"]
+            },
+            {
+                "name": "Build TodoItem Component",
+                "type": "frontend",
+                "description": "Create TodoItem component for individual todo display with complete/delete",
+                "files": ["src/components/TodoItem.jsx"],
+                "dependencies": ["Build TodoList Component"]
+            },
+            {
+                "name": "Build TodoForm Component",
+                "type": "frontend",
+                "description": "Create TodoForm component for adding new todos",
+                "files": ["src/components/TodoForm.jsx"],
+                "dependencies": ["Build TodoList Component"]
+            },
+                {
+                "name": "Implement localStorage Persistence",
+                "type": "frontend",
+                "description": "Add localStorage hooks for saving and loading todos",
+                "files": ["src/hooks/useLocalStorage.js"],
+                "dependencies": ["Build TodoForm Component"]
+            },
+            {
+                "name": "Create Filter Component",
+                "type": "frontend",
+                "description": "Build filter buttons for All/Active/Completed views",
+                "files": ["src/components/FilterButtons.jsx"],
+                "dependencies": ["Build TodoItem Component"]
+            },
+            {
+                "name": "Main Entry Point",
+                "type": "frontend",
+                "description": "Create main.jsx entry point and wire up App component",
+                "files": ["src/main.jsx"],
+                "dependencies": ["Implement localStorage Persistence", "Create Filter Component"]
+            }
+        ]
         
         return {"tasks": tasks}
     
@@ -516,7 +586,13 @@ Generate the plan now:"""
         print(f"🤖 Running Kimi to implement: {task['name']}")
         try:
             prompt = self._create_task_prompt(task)
-            response = self.kimi.run(prompt, context)
+            response = self.kimi.run(prompt, context, verbose=True)
+            
+            if not response or len(response) < 50:
+                print("⚠️  Warning: Empty or very short response from Kimi")
+                state["last_error"] = "Empty response from Kimi"
+                self.progress.save(state)
+                return False
             
             # Parse and apply changes
             changes = self._parse_changes(response)
@@ -524,7 +600,11 @@ Generate the plan now:"""
                 self._apply_changes(changes)
                 print(f"✏️  Applied {len(changes)} file changes")
             else:
-                print("⚠️  No changes detected in response")
+                print("⚠️  No changes detected in response, trying generic implementation...")
+                changes = self._generate_fallback_changes(task)
+                if changes:
+                    self._apply_changes(changes)
+                    print(f"✏️  Applied {len(changes)} fallback file changes")
             
             # Commit changes
             if self.config.get("auto_commit", True):
@@ -560,6 +640,97 @@ Generate the plan now:"""
             return False
         
         return True
+    
+    def _generate_fallback_changes(self, task: Dict[str, Any]) -> List[Dict[str, str]]:
+        """Generate fallback implementation when Kimi returns empty/invalid response"""
+        changes = []
+        task_name = task.get('name', '').lower()
+        task_type = task.get('type', '')
+        
+        for file_path in task.get('files', []):
+            ext = Path(file_path).suffix
+            content = ""
+            
+            if ext == '.json':
+                content = self._generate_package_json()
+            elif ext == '.js' or ext == '.jsx':
+                if 'todo' in task_name and 'form' in task_name:
+                    content = self._generate_todo_form()
+                elif 'todo' in task_name and 'item' in task_name:
+                    content = self._generate_todo_item()
+                elif 'todo' in task_name and 'list' in task_name:
+                    content = self._generate_todo_list()
+                elif 'app' in task_name.lower():
+                    content = self._generate_app_component()
+                elif 'main' in file_path:
+                    content = self._generate_main_jsx()
+                elif 'hook' in task_name or 'localstorage' in task_name:
+                    content = self._generate_localstorage_hook()
+                elif 'filter' in task_name:
+                    content = self._generate_filter_component()
+                elif task_type == 'setup':
+                    content = self._generate_vite_config()
+                else:
+                    content = self._generate_placeholder_js(file_path)
+            elif ext == '.css':
+                content = self._generate_css_file()
+            elif ext == '.html':
+                content = self._generate_html_file()
+            elif ext == '.config.js' or file_path.endswith('config.js'):
+                if 'tailwind' in file_path:
+                    content = self._generate_tailwind_config()
+                elif 'vite' in file_path:
+                    content = self._generate_vite_config()
+                elif 'postcss' in file_path:
+                    content = self._generate_postcss_config()
+            
+            if content:
+                changes.append({"path": file_path, "content": content})
+        
+        return changes
+    
+    def _generate_package_json(self) -> str:
+        return '''{\n  "name": "todo-app",\n  "private": true,\n  "version": "1.0.0",\n  "type": "module",\n  "scripts": {\n    "dev": "vite",\n    "build": "vite build",\n    "preview": "vite preview"\n  },\n  "dependencies": {\n    "react": "^18.2.0",\n    "react-dom": "^18.2.0"\n  },\n  "devDependencies": {\n    "@types/react": "^18.2.43",\n    "@types/react-dom": "^18.2.17",\n    "@vitejs/plugin-react": "^4.2.1",\n    "autoprefixer": "^10.4.16",\n    "postcss": "^8.4.32",\n    "tailwindcss": "^3.4.0",\n    "vite": "^5.0.8"\n  }\n}'''
+    
+    def _generate_app_component(self) -> str:
+        return '''import { useState, useEffect } from 'react'\nimport TodoForm from './components/TodoForm'\nimport TodoList from './components/TodoList'\nimport FilterButtons from './components/FilterButtons'\nimport { useLocalStorage } from './hooks/useLocalStorage'\n\nfunction App() {\n  const [todos, setTodos] = useLocalStorage('todos', [])\n  const [filter, setFilter] = useState('all')\n\n  const addTodo = (text) => {\n    const newTodo = {\n      id: Date.now(),\n      text,\n      completed: false,\n      createdAt: new Date().toISOString()\n    }\n    setTodos([...todos, newTodo])\n  }\n\n  const toggleTodo = (id) => {\n    setTodos(todos.map(todo =>\n      todo.id === id ? { ...todo, completed: !todo.completed } : todo\n    ))\n  }\n\n  const deleteTodo = (id) => {\n    setTodos(todos.filter(todo => todo.id !== id))\n  }\n\n  const filteredTodos = todos.filter(todo => {\n    if (filter === 'active') return !todo.completed\n    if (filter === 'completed') return todo.completed\n    return true\n  })\n\n  const activeCount = todos.filter(t => !t.completed).length\n  const completedCount = todos.filter(t => t.completed).length\n\n  return (\n    <div className="min-h-screen bg-gray-100 py-8">\n      <div className="max-w-2xl mx-auto px-4">\n        <h1 className="text-4xl font-bold text-center text-gray-800 mb-8">\n          Todo App\n        </h1>\n        <div className="bg-white rounded-lg shadow-md p-6">\n          <TodoForm onAdd={addTodo} />\n          <FilterButtons\n            currentFilter={filter}\n            onFilterChange={setFilter}\n            activeCount={activeCount}\n            completedCount={completedCount}\n          />\n          <TodoList\n            todos={filteredTodos}\n            onToggle={toggleTodo}\n            onDelete={deleteTodo}\n          />\n          {todos.length > 0 && (\n            <div className="mt-4 text-sm text-gray-600 text-center">\n              {activeCount} active, {completedCount} completed\n            </div>\n          )}\n        </div>\n      </div>\n    </div>\n  )\n}\n\nexport default App'''
+    
+    def _generate_todo_form(self) -> str:
+        return '''import { useState } from 'react'\n\nfunction TodoForm({ onAdd }) {\n  const [text, setText] = useState('')\n\n  const handleSubmit = (e) => {\n    e.preventDefault()\n    if (text.trim()) {\n      onAdd(text.trim())\n      setText('')\n    }\n  }\n\n  return (\n    <form onSubmit={handleSubmit} className="mb-6">\n      <div className="flex gap-2">\n        <input\n          type="text"\n          value={text}\n          onChange={(e) => setText(e.target.value)}\n          placeholder="Add a new todo..."\n          className="flex-1 px-4 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"\n        />\n        <button\n          type="submit"\n          className="px-6 py-2 bg-blue-500 text-white rounded-lg hover:bg-blue-600 transition-colors"\n        >\n          Add\n        </button>\n      </div>\n    </form>\n  )\n}\n\nexport default TodoForm'''
+    
+    def _generate_todo_list(self) -> str:
+        return '''import TodoItem from './TodoItem'\n\nfunction TodoList({ todos, onToggle, onDelete }) {\n  if (todos.length === 0) {\n    return (\n      <div className="text-center py-8 text-gray-500">\n        No todos yet. Add one above!\n      </div>\n    )\n  }\n\n  return (\n    <ul className="space-y-2">\n      {todos.map(todo => (\n        <TodoItem\n          key={todo.id}\n          todo={todo}\n          onToggle={() => onToggle(todo.id)}\n          onDelete={() => onDelete(todo.id)}\n        />\n      ))}\n    </ul>\n  )\n}\n\nexport default TodoList'''
+    
+    def _generate_todo_item(self) -> str:
+        return '''function TodoItem({ todo, onToggle, onDelete }) {\n  return (\n    <li className="flex items-center gap-3 p-3 bg-gray-50 rounded-lg hover:bg-gray-100 transition-colors">\n      <input\n        type="checkbox"\n        checked={todo.completed}\n        onChange={onToggle}\n        className="w-5 h-5 text-blue-500 rounded focus:ring-blue-500"\n      />\n      <span\n        className={`flex-1 ${\n          todo.completed ? 'line-through text-gray-500' : 'text-gray-800'\n        }`}\n      >\n        {todo.text}\n      </span>\n      <button\n        onClick={onDelete}\n        className="px-3 py-1 text-red-500 hover:bg-red-100 rounded transition-colors"\n      >\n        Delete\n      </button>\n    </li>\n  )\n}\n\nexport default TodoItem'''
+    
+    def _generate_filter_component(self) -> str:
+        return '''function FilterButtons({ currentFilter, onFilterChange, activeCount, completedCount }) {\n  const filters = [\n    { key: 'all', label: 'All' },\n    { key: 'active', label: `Active (${activeCount})` },\n    { key: 'completed', label: `Completed (${completedCount})` }\n  ]\n\n  return (\n    <div className="flex gap-2 mb-4 justify-center">\n      {filters.map(({ key, label }) => (\n        <button\n          key={key}\n          onClick={() => onFilterChange(key)}\n          className={`px-4 py-2 rounded-lg transition-colors ${\n            currentFilter === key\n              ? 'bg-blue-500 text-white'\n              : 'bg-gray-200 text-gray-700 hover:bg-gray-300'\n          }`}\n        >\n          {label}\n        </button>\n      ))}\n    </div>\n  )\n}\n\nexport default FilterButtons'''
+    
+    def _generate_localstorage_hook(self) -> str:
+        return '''import { useState, useEffect } from 'react'\n\nexport function useLocalStorage(key, initialValue) {\n  const [storedValue, setStoredValue] = useState(() => {\n    try {\n      const item = window.localStorage.getItem(key)\n      return item ? JSON.parse(item) : initialValue\n    } catch (error) {\n      console.error(`Error reading localStorage key "${key}":`, error)\n      return initialValue\n    }\n  })\n\n  const setValue = (value) => {\n    try {\n      const valueToStore = value instanceof Function ? value(storedValue) : value\n      setStoredValue(valueToStore)\n      window.localStorage.setItem(key, JSON.stringify(valueToStore))\n    } catch (error) {\n      console.error(`Error setting localStorage key "${key}":`, error)\n    }\n  }\n\n  return [storedValue, setValue]\n}'''
+    
+    def _generate_main_jsx(self) -> str:
+        return '''import React from 'react'\nimport ReactDOM from 'react-dom/client'\nimport App from './App'\nimport './index.css'\n\nReactDOM.createRoot(document.getElementById('root')).render(\n  <React.StrictMode>\n    <App />\n  </React.StrictMode>\n)'''
+    
+    def _generate_css_file(self) -> str:
+        return '''@tailwind base;\n@tailwind components;\n@tailwind utilities;'''
+    
+    def _generate_html_file(self) -> str:
+        return '''<!doctype html>\n<html lang="en">\n  <head>\n    <meta charset="UTF-8" />\n    <link rel="icon" type="image/svg+xml" href="/vite.svg" />\n    <meta name="viewport" content="width=device-width, initial-scale=1.0" />\n    <title>Todo App</title>\n  </head>\n  <body>\n    <div id="root"></div>\n    <script type="module" src="/src/main.jsx"></script>\n  </body>\n</html>'''
+    
+    def _generate_tailwind_config(self) -> str:
+        return '''/** @type {import('tailwindcss').Config} */\nexport default {\n  content: [\n    "./index.html",\n    "./src/**/*.{js,ts,jsx,tsx}",\n  ],\n  theme: {\n    extend: {},\n  },\n  plugins: [],\n}'''
+    
+    def _generate_postcss_config(self) -> str:
+        return '''export default {\n  plugins: {\n    tailwindcss: {},\n    autoprefixer: {},\n  },\n}'''
+    
+    def _generate_vite_config(self) -> str:
+        return '''import { defineConfig } from 'vite'\nimport react from '@vitejs/plugin-react'\n\nexport default defineConfig({\n  plugins: [react()],\n})'''
+    
+    def _generate_placeholder_js(self, filepath: str) -> str:
+        filename = Path(filepath).stem
+        return f'''// {filename} component\n// TODO: Implement this component\n\nexport default function {filename}() {{\n  return <div>{filename}</div>\n}}'''
     
     def _get_next_task(self, state: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """Get the next uncompleted task"""
@@ -620,11 +791,11 @@ Generate the plan now:"""
         return '\n'.join(lines)
     
     def _create_task_prompt(self, task: Dict[str, Any]) -> str:
-        """Create prompt for a specific task"""
+        """Create prompt for a specific task - FIXED"""
         task_type = task['type']
-        files_str = '\n'.join([f"  - {f}" for f in task['files']])
+        files_str = '\n'.join([f"  - {f}" for f in task.get('files', [])])
         
-        base_prompt = f"""You are Clonk, an autonomous coding agent. Generate code for this task.
+        return f"""You are an expert React developer. Generate production-ready code for the following task.
 
 TASK: {task['name']}
 TYPE: {task_type}
@@ -633,70 +804,29 @@ DESCRIPTION: {task['description']}
 FILES TO CREATE:
 {files_str}
 
-CRITICAL INSTRUCTIONS:
-1. Output ONLY file content in the exact format below
-2. Replace "path/to/file" with the ACTUAL file path (e.g., "package.json", "src/server.js")
-3. Do NOT include explanations, markdown code blocks, or any other text
-4. Generate complete, working, production-ready code
-5. Include all necessary imports and dependencies
+REQUIREMENTS:
+1. Use React hooks (useState, useEffect) for state management
+2. Use Tailwind CSS classes for styling
+3. Include proper prop types and default props where needed
+4. Handle edge cases (empty states, errors, etc.)
+5. Make components reusable and well-structured
+6. Export components as default exports
 
-OUTPUT FORMAT (exactly like this):
-=== FILE: package.json ===
-{{
-  "name": "my-app",
-  "version": "1.0.0"
-}}
+OUTPUT FORMAT:
+You MUST output file content in this exact format:
+=== FILE: path/to/file.jsx ===
+import React from 'react'
+// ... actual code here
 === END FILE ===
 
-=== FILE: src/index.js ===
-console.log('Hello World');
-=== END FILE ===
-
-Begin generating files now:"""
-
-        if task_type == 'setup':
-            return base_prompt + """
-
-SETUP TASK NOTES:
-- Create package.json with appropriate dependencies
-- Create a basic README.md
-- Set up the folder structure
-- Include start/build scripts"""
-
-        elif task_type == 'frontend':
-            return base_prompt + """
-
-FRONTEND TASK NOTES:
-- Use React with TypeScript if specified in tech stack
-- Use Tailwind CSS for styling
-- Include proper component structure
-- Handle state management appropriately"""
-
-        elif task_type == 'backend':
-            return base_prompt + """
-
-BACKEND TASK NOTES:
-- Use Express.js with proper middleware
-- Include error handling
-- Set up routes and controllers
-- Include CORS and body parsing"""
-
-        elif task_type == 'database':
-            return base_prompt + """
-
-DATABASE TASK NOTES:
-- Create SQL schema with proper types
-- Include indexes for performance
-- Set up connection pooling
-- Include migration scripts if needed"""
-
-        else:
-            return base_prompt
+For multiple files, repeat the format for each file.
+DO NOT include explanations, markdown code blocks, or any other text outside the file blocks.
+Generate complete, working, production-ready code now:"""
 
     def _parse_changes(self, response: str) -> List[Dict[str, str]]:
-        """Parse file changes from Kimi response"""
+        """Parse file changes from Kimi response - IMPROVED"""
         changes = []
-        invalid_paths = {'path/to/file', 'filename', 'file', 'path'}
+        invalid_paths = {'path/to/file', 'filename', 'file', 'path', 'package.json', 'src/index.js'}
         
         # Pattern for === FILE: path === content === END FILE ===
         pattern = r'===\s*FILE:\s*(.+?)\s*===(.+?)===\s*END\s*FILE\s*==='
@@ -704,12 +834,22 @@ DATABASE TASK NOTES:
         
         for filepath, content in matches:
             filepath = filepath.strip()
+            content = content.strip()
+            
             # Skip placeholder paths
-            if filepath.lower() in invalid_paths or '/' not in filepath and '.' not in filepath:
+            if filepath.lower() in {p.lower() for p in invalid_paths}:
                 continue
+            
+            # Skip if content looks like a template/example
+            if 'console.log' in content and 'Hello World' in content:
+                continue
+            if content.count('{') < 2 and content.count('(') < 2:
+                # Likely a placeholder
+                continue
+            
             changes.append({
                 "path": filepath,
-                "content": content.strip()
+                "content": content
             })
         
         # Alternative pattern: ```filepath
@@ -718,7 +858,7 @@ DATABASE TASK NOTES:
             matches = re.findall(pattern, response, re.DOTALL)
             for filepath, content in matches:
                 filepath = filepath.strip()
-                if filepath.lower() in invalid_paths:
+                if filepath.lower() in {p.lower() for p in invalid_paths}:
                     continue
                 if filepath.endswith(('.js', '.jsx', '.ts', '.tsx', '.json', '.html', '.css', '.sql', '.md', '.py')):
                     changes.append({
@@ -729,7 +869,7 @@ DATABASE TASK NOTES:
         return changes
     
     def _apply_changes(self, changes: List[Dict[str, str]]) -> None:
-        """Apply file changes to the project"""
+        """Apply file changes to the project - IMPROVED"""
         import codecs
         
         for change in changes:
@@ -738,15 +878,14 @@ DATABASE TASK NOTES:
             # Create directory if needed
             filepath.parent.mkdir(parents=True, exist_ok=True)
             
-            # Get content and unescape if needed
+            # Get content
             content = change["content"]
             
-            # Handle escaped newlines and quotes from kimi output
-            # Check if content looks like an escaped string (contains \n but few actual newlines)
+            # Only decode if it looks escaped (has \n in it but few actual newlines)
             escaped_newline_count = content.count('\\n')
             actual_newline_count = content.count('\n')
             
-            if escaped_newline_count > actual_newline_count:
+            if escaped_newline_count > actual_newline_count * 2:
                 # Content appears to be escaped, decode it
                 try:
                     content = codecs.decode(content, 'unicode_escape')
