@@ -1,0 +1,9 @@
+{
+  "default_model": "kimi",
+  "max_iterations": 50,
+  "auto_commit": true,
+  "commit_message_template": "Clonk iteration {iteration}: {summary}",
+  "git_name": "Clonk Bot",
+  "git_email": "clonk@localhost",
+  "safety_checks": true
+}

@@ -1,0 +1,9 @@
+# Clonk Dependencies
+
+# Core (usually comes with Python)
+# pathlib, json, re, subprocess, argparse, datetime, hashlib, typing
+
+# No external dependencies required for basic functionality!
+# Kimi CLI should be installed separately:
+#   pip install kimi-cli
+# Or use the existing kimi installation at ~/.local/bin/kimi
